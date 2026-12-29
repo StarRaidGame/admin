@@ -5,9 +5,14 @@
 // slots and items into cargo. It never invents a class/module/item; the catalog
 // is the contract. The class says what FITS, the seed authors what is FITTED.
 //
-// Idempotent: re-running deletes this sector's objects (cascading to their
-// modules/cargo) and re-inserts the same scene — a varied starting area (player
-// skiff + mixed NPC ships + a station + asteroids).
+// It also authors the galaxy's geography: sectors, jump gates and map features (see
+// galaxy.go).
+//
+// Idempotent: re-running replaces the objects the seed itself authored in the
+// starting sector (cascading to their modules/cargo) with the same scene — a varied
+// starting area (player skiff + mixed NPC ships + a station + asteroids) — and
+// updates the geography in place, so its ids stay stable. Anything else in the
+// database is left alone.
 package main
 
 import (
@@ -22,15 +27,24 @@ import (
 )
 
 const (
-	sectorName    = "Starting Area"
 	testEmail     = "test@example.org"
 	testPassword  = "1234"
 	characterName = "Test Pilot"
 )
 
-// shipModules is the standard ship fitting the seed authors: generator + shield +
-// thruster (all internal). Stations drop the thruster; asteroids carry none.
-var shipModules = []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion"}
+// combatShipModules is the armed fitting: generator, shield and thruster (all
+// internal) plus a turret and a sensor (two external slots). Fitted on the player
+// skiff and the Marauder so both are armed, sensor-equipped combatants (Phase 5). They
+// carry ammunition to fire.
+var combatShipModules = []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion", "turret_basic", "sensor_basic"}
+
+// decoyShipModules is an unarmed ship whose scan results are false, and
+// guardShipModules one that is hard to detect. The guard has a second generator so its
+// power covers the sensor and jammer as well.
+var (
+	decoyShipModules = []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion", "jammer_decoy"}
+	guardShipModules = []string{"gen_hydrogen_basic", "gen_hydrogen_basic", "shield_basic", "thruster_ion", "jammer_basic", "sensor_basic"}
+)
 
 // cargoSpec is one cargo stack to place in an instance's base hold.
 type cargoSpec struct {
@@ -39,7 +53,8 @@ type cargoSpec struct {
 }
 
 // placement is one object in the starting scene: a class, a name, an optional
-// owner (nil = NPC/structure/asteroid), a position, and its authored fitting.
+// owner (nil = NPC/structure/asteroid), a position relative to the starting sector's
+// centre, and its authored fitting.
 type placement struct {
 	class   string
 	name    string
@@ -49,17 +64,19 @@ type placement struct {
 	cargo   []cargoSpec
 }
 
-// scene is the varied starting area: the player's skiff at the origin, mixed NPC
-// ships, a station, and several asteroids spread around it.
+// scene is the varied starting area: the player's skiff at the sector's centre,
+// mixed NPC ships, a station, and several asteroids spread around it. The asteroids
+// lie inside the start sector's two asteroid fields (see galaxy.go), so the galaxy
+// map tells the truth about them; the last three are the unlisted field.
 var scene = []placement{
 	{class: "skiff", name: "Test Pilot's Ship", owned: true, x: 0, y: 0,
-		modules: shipModules, cargo: []cargoSpec{{"hydrogen", 100}}},
+		modules: combatShipModules, cargo: []cargoSpec{{"hydrogen", 100}, {"ammunition", 50}}},
 	{class: "corvette", name: "Marauder", x: 6000, y: 0,
-		modules: shipModules, cargo: []cargoSpec{{"hydrogen", 200}, {"ammunition", 50}}},
+		modules: combatShipModules, cargo: []cargoSpec{{"hydrogen", 200}, {"ammunition", 50}}},
 	{class: "hauler", name: "Drifter", x: 0, y: 6000,
-		modules: shipModules, cargo: []cargoSpec{{"hydrogen", 500}, {"iron_ore", 1000}}},
+		modules: decoyShipModules, cargo: []cargoSpec{{"hydrogen", 500}, {"iron_ore", 1000}}},
 	{class: "cruiser", name: "Sentinel", x: -6000, y: -6000,
-		modules: shipModules, cargo: []cargoSpec{{"hydrogen", 300}}},
+		modules: guardShipModules, cargo: []cargoSpec{{"hydrogen", 300}}},
 	{class: "station", name: "Waystation", x: 8000, y: 8000,
 		modules: []string{"gen_hydrogen_basic", "shield_basic"}, cargo: []cargoSpec{{"hydrogen", 2000}}},
 	{class: "asteroid", name: "Asteroid Alpha", x: 3000, y: -3000,
@@ -68,6 +85,12 @@ var scene = []placement{
 		cargo: []cargoSpec{{"iron_ore", 3000}}},
 	{class: "asteroid", name: "Asteroid Gamma", x: 9000, y: -2000,
 		cargo: []cargoSpec{{"ice", 4000}}},
+	{class: "asteroid", name: "Asteroid Delta", x: -18500, y: 24500,
+		cargo: []cargoSpec{{"iron_ore", 9000}}},
+	{class: "asteroid", name: "Asteroid Epsilon", x: -16000, y: 23000,
+		cargo: []cargoSpec{{"iron_ore", 7000}, {"ice", 3000}}},
+	{class: "asteroid", name: "Asteroid Zeta", x: -20000, y: 22500,
+		cargo: []cargoSpec{{"ice", 8000}}},
 }
 
 func main() {
@@ -93,18 +116,13 @@ func run() error {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after a successful Commit
 
-	// Sector — idempotent: reuse the existing "Starting Area" if present.
-	var sectorID int64
-	err = tx.QueryRow(ctx, `SELECT id FROM sectors WHERE name = $1`, sectorName).Scan(&sectorID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if err = tx.QueryRow(ctx,
-			`INSERT INTO sectors (name) VALUES ($1) RETURNING id`, sectorName,
-		).Scan(&sectorID); err != nil {
-			return fmt.Errorf("insert sector: %w", err)
-		}
-	} else if err != nil {
-		return fmt.Errorf("lookup sector: %w", err)
+	// Geography — sectors (the starting one first), gates and map features.
+	sectorIDs, err := seedGalaxy(ctx, tx)
+	if err != nil {
+		return err
 	}
+	start := sectors[0]
+	sectorID := sectorIDs[start.name]
 
 	// Account — upsert by the unique email so the hash/status stay re-runnable.
 	hash, err := bcrypt.GenerateFromPassword([]byte(testPassword), bcrypt.DefaultCost)
@@ -145,10 +163,22 @@ func run() error {
 		return err
 	}
 
-	// Objects — delete this sector's existing objects (cascades to object_modules
-	// and object_items), then author the scene fresh so re-seeding is deterministic.
-	if _, err = tx.Exec(ctx, `DELETE FROM objects WHERE sector_id = $1`, sectorID); err != nil {
-		return fmt.Errorf("clear sector objects: %w", err)
+	// Objects — delete what an earlier seed authored in the starting sector
+	// (cascades to object_modules and object_items), then author the scene fresh so
+	// re-seeding is deterministic. Seed-owned means: the test character's ships, and
+	// unowned objects with a name from the scene. Other players' ships and objects
+	// added by hand survive.
+	names := make([]string, len(scene))
+	for i, p := range scene {
+		names[i] = p.name
+	}
+	if _, err = tx.Exec(ctx,
+		`DELETE FROM objects
+		  WHERE sector_id = $1
+		    AND (owner_character_id = $2 OR (owner_character_id IS NULL AND name = ANY($3)))`,
+		sectorID, characterID, names,
+	); err != nil {
+		return fmt.Errorf("clear seeded objects: %w", err)
 	}
 
 	objectIDs := make([]int64, 0, len(scene))
@@ -157,6 +187,7 @@ func run() error {
 		if p.owned {
 			owner = &characterID
 		}
+		p.x, p.y = start.x()+p.x, start.y()+p.y // scene offsets → galaxy coordinates
 		id, err := cat.fit(ctx, tx, sectorID, owner, p)
 		if err != nil {
 			return fmt.Errorf("fit %q (%s): %w", p.name, p.class, err)
@@ -169,7 +200,12 @@ func run() error {
 	}
 
 	slog.Info("seeded starting world",
+		"sectors", len(sectors),
+		"gates", len(gates),
+		"features", len(features),
 		"sector_id", sectorID,
+		"sector_x", start.x(),
+		"sector_y", start.y(),
 		"account_id", accountID,
 		"character_id", characterID,
 		"objects", len(objectIDs),

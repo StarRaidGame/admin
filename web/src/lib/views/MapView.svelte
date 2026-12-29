@@ -11,8 +11,10 @@
   let loading = $state(true)
 
   // Canvas + view transform. screen = (world - cam) * scale, y flipped so +y is up.
-  let canvas
-  let wrap
+  // canvas/wrap are $state because the canvas is mounted late, and again after
+  // looking at an empty sector: the size and draw effects must follow it.
+  let canvas = $state()
+  let wrap = $state()
   let W = $state(600)
   let H = $state(400)
   let cam = $state({ x: 0, y: 0 })
@@ -154,7 +156,8 @@
     const sx = e.clientX - rect.left, sy = e.clientY - rect.top
     const before = toWorld(sx, sy)
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15
-    scale = Math.max(1e-4, Math.min(50, scale * factor))
+    // The lower limit lets the whole galaxy (10 billion units) fit the canvas.
+    scale = Math.max(1e-8, Math.min(50, scale * factor))
     // Keep the cursor's world point stationary.
     const after = toWorld(sx, sy)
     cam = { x: cam.x + (before.wx - after.wx), y: cam.y + (before.wy - after.wy) }
