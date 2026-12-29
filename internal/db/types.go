@@ -78,7 +78,7 @@ type ObjectRow struct {
 }
 
 // ObjectDetail is the full object page: identity, class caps, position/sector,
-// owner, live hull/shield, plus its fitting and cargo.
+// owner, live hull/shield/armour, plus its fitting and cargo.
 type ObjectDetail struct {
 	ID               int64           `json:"id"`
 	Name             *string         `json:"name"`
@@ -87,6 +87,7 @@ type ObjectDetail struct {
 	Y                int64           `json:"y"`
 	Health           *int            `json:"health"`
 	Shield           *int            `json:"shield"`
+	Armour           *int            `json:"armour"`
 	CreatedAt        time.Time       `json:"created_at"`
 	UpdatedAt        time.Time       `json:"updated_at"`
 	Class            ClassInfo       `json:"class"`
@@ -117,6 +118,8 @@ type ModuleFitting struct {
 	ID        int64           `json:"id"`
 	Key       string          `json:"key"`
 	Name      string          `json:"name"`
+	Tier      string          `json:"tier"`
+	SizeClass string          `json:"size_class"`
 	SlotKind  string          `json:"slot_kind"`
 	SlotIndex int             `json:"slot_index"`
 	Quality   int             `json:"quality"`
@@ -124,12 +127,15 @@ type ModuleFitting struct {
 	Params    json.RawMessage `json:"params"`
 }
 
-// CargoStack is one cargo stack (an object_items row joined to its item type).
+// CargoStack is one cargo stack: an object_items row joined to its item type, or an
+// object_stored_modules row, a spare module, joined to its module type. The latter have
+// the category "module" and a tier. IDs are unique within each of the two only.
 type CargoStack struct {
 	ID       int64  `json:"id"`
 	Key      string `json:"key"`
 	Name     string `json:"name"`
 	Category string `json:"category"`
+	Tier     string `json:"tier"`
 	Quantity int64  `json:"quantity"`
 }
 

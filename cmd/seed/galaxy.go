@@ -96,7 +96,7 @@ type featureSpec struct {
 // match real objects of the scene; the other sectors are not simulated yet, so
 // theirs exist on the map only. Fields get richer as safety fades (docs/survival.md).
 var features = []featureSpec{
-	{sector: "Starting Area", kind: "station", name: "Waystation", x: 8000, y: 8000, common: true},
+	{sector: "Starting Area", kind: "station", name: "Waystation", x: -1200, y: -1400, common: true},
 	{sector: "Starting Area", kind: "asteroid_field", name: "Waystation Field", x: 2500, y: -500, radius: 8000, richness: 6, common: true},
 	{sector: "Starting Area", kind: "asteroid_field", name: "Unlisted Field 1", x: -18000, y: 24000, radius: 5000, richness: 8},
 

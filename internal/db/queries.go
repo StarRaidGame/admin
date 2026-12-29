@@ -170,7 +170,7 @@ func (d *DB) Object(ctx context.Context, id int64) (*ObjectDetail, error) {
 	var o ObjectDetail
 	var slots []byte
 	err := d.pool.QueryRow(ctx, `
-		SELECT o.id, o.name, o.status, o.x, o.y, o.health, o.shield,
+		SELECT o.id, o.name, o.status, o.x, o.y, o.health, o.shield, o.armour,
 		       o.created_at, o.updated_at,
 		       oc.key, oc.name, oc.kind, oc.size_class, oc.base_mass,
 		       oc.base_cargo_volume, oc.slots,
@@ -181,7 +181,7 @@ func (d *DB) Object(ctx context.Context, id int64) (*ObjectDetail, error) {
 		  JOIN sectors s ON s.id = o.sector_id
 		  LEFT JOIN characters ch ON ch.id = o.owner_character_id
 		 WHERE o.id = $1`, id).
-		Scan(&o.ID, &o.Name, &o.Status, &o.X, &o.Y, &o.Health, &o.Shield,
+		Scan(&o.ID, &o.Name, &o.Status, &o.X, &o.Y, &o.Health, &o.Shield, &o.Armour,
 			&o.CreatedAt, &o.UpdatedAt,
 			&o.Class.Key, &o.Class.Name, &o.Class.Kind, &o.Class.SizeClass, &o.Class.BaseMass,
 			&o.Class.BaseCargoVolume, &slots,
@@ -198,7 +198,7 @@ func (d *DB) Object(ctx context.Context, id int64) (*ObjectDetail, error) {
 	o.Cargo = []CargoStack{}
 
 	mrows, err := d.pool.Query(ctx, `
-		SELECT om.id, mt.key, mt.name, om.slot_kind, om.slot_index,
+		SELECT om.id, mt.key, mt.name, mt.tier, mt.size_class, om.slot_kind, om.slot_index,
 		       om.quality, om.status, mt.params
 		  FROM object_modules om
 		  JOIN module_types mt ON mt.id = om.module_type_id
@@ -211,7 +211,7 @@ func (d *DB) Object(ctx context.Context, id int64) (*ObjectDetail, error) {
 	for mrows.Next() {
 		var m ModuleFitting
 		var params []byte
-		if err := mrows.Scan(&m.ID, &m.Key, &m.Name, &m.SlotKind, &m.SlotIndex,
+		if err := mrows.Scan(&m.ID, &m.Key, &m.Name, &m.Tier, &m.SizeClass, &m.SlotKind, &m.SlotIndex,
 			&m.Quality, &m.Status, &params); err != nil {
 			return nil, fmt.Errorf("scan module: %w", err)
 		}
@@ -223,18 +223,23 @@ func (d *DB) Object(ctx context.Context, id int64) (*ObjectDetail, error) {
 	}
 
 	crows, err := d.pool.Query(ctx, `
-		SELECT oi.id, it.key, it.name, it.category, oi.quantity
+		SELECT oi.id, it.key, it.name, it.category, '', oi.quantity
 		  FROM object_items oi
 		  JOIN item_types it ON it.id = oi.item_type_id
 		 WHERE oi.object_id = $1
-		 ORDER BY it.name`, id)
+		UNION ALL
+		SELECT os.id, mt.key, mt.name, 'module', mt.tier, os.quantity
+		  FROM object_stored_modules os
+		  JOIN module_types mt ON mt.id = os.module_type_id
+		 WHERE os.object_id = $1
+		 ORDER BY 4, 3`, id)
 	if err != nil {
 		return nil, fmt.Errorf("object items: %w", err)
 	}
 	defer crows.Close()
 	for crows.Next() {
 		var c CargoStack
-		if err := crows.Scan(&c.ID, &c.Key, &c.Name, &c.Category, &c.Quantity); err != nil {
+		if err := crows.Scan(&c.ID, &c.Key, &c.Name, &c.Category, &c.Tier, &c.Quantity); err != nil {
 			return nil, fmt.Errorf("scan cargo: %w", err)
 		}
 		o.Cargo = append(o.Cargo, c)

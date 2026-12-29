@@ -32,6 +32,8 @@
       .map(([k, v]) => `${k.replaceAll('_', ' ')}: ${typeof v === 'number' ? num(v) : v}`)
   }
 
+  const tierBadge = (tier) => ({ advanced: 'badge-info', rare: 'badge-warning' })[tier] ?? 'badge-ghost'
+
   let slots = $derived(Array.isArray(obj?.class?.slots) ? obj.class.slots : [])
 </script>
 
@@ -80,6 +82,10 @@
             <div class="opacity-60 text-xs">Shield</div>
             <div class="text-lg tabular font-semibold">{num(obj.shield)}</div>
           </div>
+          <div>
+            <div class="opacity-60 text-xs">Armour</div>
+            <div class="text-lg tabular font-semibold">{num(obj.armour)}</div>
+          </div>
         </div>
       </div>
     </div>
@@ -98,11 +104,13 @@
         <div class="overflow-x-auto">
           {#if obj.modules.length}
             <table class="table table-sm">
-              <thead><tr><th>Module</th><th>Slot</th><th>Quality</th><th>Status</th><th>Parameters</th></tr></thead>
+              <thead><tr><th>Module</th><th>Tier</th><th>Size</th><th>Slot</th><th>Quality</th><th>Status</th><th>Parameters</th></tr></thead>
               <tbody>
                 {#each obj.modules as m}
                   <tr>
                     <td class="font-medium">{m.name} <span class="opacity-50 font-mono text-xs">({m.key})</span></td>
+                    <td><span class="badge badge-sm {tierBadge(m.tier)}">{m.tier}</span></td>
+                    <td class="text-xs opacity-70">{m.size_class}</td>
                     <td class="text-xs opacity-70">{m.slot_kind} #{m.slot_index}</td>
                     <td class="tabular">{m.quality}</td>
                     <td><span class="badge badge-ghost badge-sm">{m.status}</span></td>
@@ -131,12 +139,13 @@
         <div class="overflow-x-auto">
           {#if obj.cargo.length}
             <table class="table table-sm">
-              <thead><tr><th>Item</th><th>Category</th><th class="text-right">Quantity</th></tr></thead>
+              <thead><tr><th>Item</th><th>Category</th><th>Tier</th><th class="text-right">Quantity</th></tr></thead>
               <tbody>
                 {#each obj.cargo as c}
                   <tr>
                     <td class="font-medium">{c.name} <span class="opacity-50 font-mono text-xs">({c.key})</span></td>
                     <td><span class="badge badge-ghost badge-sm">{c.category}</span></td>
+                    <td>{#if c.tier}<span class="badge badge-sm {tierBadge(c.tier)}">{c.tier}</span>{/if}</td>
                     <td class="text-right tabular">{num(c.quantity)}</td>
                   </tr>
                 {/each}

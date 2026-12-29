@@ -17,10 +17,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
@@ -32,18 +34,21 @@ const (
 	characterName = "Test Pilot"
 )
 
-// combatShipModules is the armed fitting: generator, shield and thruster (all
-// internal) plus a turret and a sensor (two external slots). Fitted on the player
-// skiff and the Marauder so both are armed, sensor-equipped combatants (Phase 5). They
-// carry ammunition to fire.
-var combatShipModules = []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion", "turret_basic", "sensor_basic"}
-
-// decoyShipModules is an unarmed ship whose scan results are false, and
-// guardShipModules one that is hard to detect. The guard has a second generator so its
-// power covers the sensor and jammer as well.
+// The fittings of the scene, one kind of ship each. validate checks them against the
+// catalog: slots, sizes, power and hold.
 var (
-	decoyShipModules = []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion", "jammer_decoy"}
-	guardShipModules = []string{"gen_hydrogen_basic", "gen_hydrogen_basic", "shield_basic", "thruster_ion", "jammer_basic", "sensor_basic"}
+	// The player starts with ordinary modules, a little spare power and an empty slot.
+	playerModules = []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion", "turret_basic", "sensor_basic"}
+	laserModules  = []string{"gen_hydrogen_basic", "gen_hydrogen_basic", "shield_basic", "sprint_thruster_common_n", "laser_common_n", "sensor_basic"}
+	// Missiles are for large targets at a distance, so this one has a better sensor.
+	missileModules = []string{"gen_hydrogen_basic", "gen_hydrogen_basic", "fast_shield_common_n", "thruster_ion", "missile_launcher_common_n", "sensor_advanced_n"}
+	// Heavy, slow and without a shield.
+	armouredModules = []string{"gen_hydrogen_basic", "thruster_ion", "armour_plates_advanced_n", "armour_plates_common_n", "cannon_advanced_n", "sensor_basic"}
+	// Unarmed, and its scan results are false: the decoy is a rare module.
+	decoyModules = []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion", "cargo_bay_common_b", "jammer_decoy"}
+	// Hard to detect and hard to beat.
+	guardModules = []string{"nuclear_reactor_common_b", "shield_generator_common_b", "ion_thruster_common_h", "armour_plates_rare_b", "battery_common_n",
+		"jammer_basic", "sensor_basic", "laser_rare_n", "turret_basic"}
 )
 
 // cargoSpec is one cargo stack to place in an instance's base hold.
@@ -62,6 +67,7 @@ type placement struct {
 	x, y    int64
 	modules []string
 	cargo   []cargoSpec
+	spares  []cargoSpec // spare modules in the hold, by module key
 }
 
 // scene is the varied starting area: the player's skiff at the sector's centre,
@@ -70,14 +76,19 @@ type placement struct {
 // map tells the truth about them; the last three are the unlisted field.
 var scene = []placement{
 	{class: "skiff", name: "Test Pilot's Ship", owned: true, x: 0, y: 0,
-		modules: combatShipModules, cargo: []cargoSpec{{"hydrogen", 100}, {"ammunition", 50}}},
+		modules: playerModules, cargo: []cargoSpec{{"hydrogen", 100}, {"ammunition", 120}}},
 	{class: "corvette", name: "Marauder", x: 6000, y: 0,
-		modules: combatShipModules, cargo: []cargoSpec{{"hydrogen", 200}, {"ammunition", 50}}},
+		modules: laserModules, cargo: []cargoSpec{{"hydrogen", 120}}},
+	{class: "corvette", name: "Kestrel", x: -2000, y: 8500,
+		modules: missileModules, cargo: []cargoSpec{{"hydrogen", 40}, {"missiles", 20}}},
+	{class: "corvette", name: "Granite", x: 9000, y: 5000,
+		modules: armouredModules, cargo: []cargoSpec{{"hydrogen", 40}, {"ammunition", 150}}},
 	{class: "hauler", name: "Drifter", x: 0, y: 6000,
-		modules: decoyShipModules, cargo: []cargoSpec{{"hydrogen", 500}, {"iron_ore", 1000}}},
+		modules: decoyModules, cargo: []cargoSpec{{"hydrogen", 500}, {"iron_ore", 1000}}, spares: []cargoSpec{{"battery_common_n", 2}}},
 	{class: "cruiser", name: "Sentinel", x: -6000, y: -6000,
-		modules: guardShipModules, cargo: []cargoSpec{{"hydrogen", 300}}},
-	{class: "station", name: "Waystation", x: 8000, y: 8000,
+		modules: guardModules, cargo: []cargoSpec{{"hydrogen", 300}, {"ammunition", 300}}},
+	// Close enough to the start for the player to refit at once.
+	{class: "station", name: "Waystation", x: -1200, y: -1400,
 		modules: []string{"gen_hydrogen_basic", "shield_basic"}, cargo: []cargoSpec{{"hydrogen", 2000}}},
 	{class: "asteroid", name: "Asteroid Alpha", x: 3000, y: -3000,
 		cargo: []cargoSpec{{"iron_ore", 5000}, {"ice", 2000}}},
@@ -164,7 +175,7 @@ func run() error {
 	}
 
 	// Objects — delete what an earlier seed authored in the starting sector
-	// (cascades to object_modules and object_items), then author the scene fresh so
+	// (cascades to object_modules, object_items and object_stored_modules), then author the scene fresh so
 	// re-seeding is deterministic. Seed-owned means: the test character's ships, and
 	// unowned objects with a name from the scene. Other players' ships and objects
 	// added by hand survive.
@@ -214,108 +225,183 @@ func run() error {
 	return nil
 }
 
-// catalog is the lookup the seed composes instances from: class id by key, module
-// (id + slot kind) by key, item id by key — all read from the synced catalog.
+// catalog is what the seed composes instances from, by key: read from the tables the
+// server synced.
 type catalog struct {
-	classID map[string]int
-	module  map[string]moduleRef
-	itemID  map[string]int
+	classes map[string]classRef
+	modules map[string]moduleRef
+	items   map[string]itemRef
+}
+
+type classRef struct {
+	id     int
+	kind   string
+	volume int64
+	slots  []slotSpec
+}
+
+// slotSpec is a group of equal slots, as in object_class.slots.
+type slotSpec struct {
+	Kind  string `json:"kind"`
+	Size  string `json:"size"`
+	Count int    `json:"count"`
 }
 
 type moduleRef struct {
-	id       int
-	slotKind string
+	id             int
+	slotKind, size string
+	volume         int64
+	params         moduleParams
+}
+
+// moduleParams are the behaviour parameters a fitting has to respect.
+type moduleParams struct {
+	PowerOutput float64 `json:"power_output"`
+	PowerDraw   float64 `json:"power_draw"`
+	CargoVolume int64   `json:"cargo_volume"`
+}
+
+type itemRef struct {
+	id     int
+	volume int64
 }
 
 func loadCatalog(ctx context.Context, tx pgx.Tx) (*catalog, error) {
-	c := &catalog{classID: map[string]int{}, module: map[string]moduleRef{}, itemID: map[string]int{}}
+	c := &catalog{classes: map[string]classRef{}, modules: map[string]moduleRef{}, items: map[string]itemRef{}}
 
-	rows, err := tx.Query(ctx, `SELECT key, id FROM object_class`)
+	rows, err := tx.Query(ctx, `SELECT key, id, kind, base_cargo_volume, slots FROM object_class`)
 	if err != nil {
 		return nil, fmt.Errorf("load classes: %w", err)
 	}
-	for rows.Next() {
-		var key string
-		var id int
-		if err := rows.Scan(&key, &id); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("scan class: %w", err)
+	var key string
+	var class classRef
+	var slots []byte
+	if _, err := pgx.ForEachRow(rows, []any{&key, &class.id, &class.kind, &class.volume, &slots}, func() error {
+		class.slots = nil // not shared with the class before
+		if err := json.Unmarshal(slots, &class.slots); err != nil {
+			return fmt.Errorf("slots of %s: %w", key, err)
 		}
-		c.classID[key] = id
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
+		c.classes[key] = class
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("load classes: %w", err)
 	}
 
-	rows, err = tx.Query(ctx, `SELECT key, id, slot_kind FROM module_types`)
+	rows, err = tx.Query(ctx, `SELECT key, id, slot_kind, size_class, volume, params FROM module_types`)
 	if err != nil {
+		return nil, fmt.Errorf("load modules (is the database migrated? `just migrate` in server): %w", err)
+	}
+	var module moduleRef
+	var params []byte
+	if _, err := pgx.ForEachRow(rows, []any{&key, &module.id, &module.slotKind, &module.size, &module.volume, &params}, func() error {
+		module.params = moduleParams{}
+		if err := json.Unmarshal(params, &module.params); err != nil {
+			return fmt.Errorf("parameters of %s: %w", key, err)
+		}
+		c.modules[key] = module
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("load modules: %w", err)
 	}
-	for rows.Next() {
-		var key, slotKind string
-		var id int
-		if err := rows.Scan(&key, &id, &slotKind); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("scan module: %w", err)
-		}
-		c.module[key] = moduleRef{id: id, slotKind: slotKind}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
 
-	rows, err = tx.Query(ctx, `SELECT key, id FROM item_types`)
+	rows, err = tx.Query(ctx, `SELECT key, id, volume FROM item_types`)
 	if err != nil {
 		return nil, fmt.Errorf("load items: %w", err)
 	}
-	for rows.Next() {
-		var key string
-		var id int
-		if err := rows.Scan(&key, &id); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("scan item: %w", err)
-		}
-		c.itemID[key] = id
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
+	var item itemRef
+	if _, err := pgx.ForEachRow(rows, []any{&key, &item.id, &item.volume}, func() error {
+		c.items[key] = item
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("load items: %w", err)
 	}
 
-	if len(c.classID) == 0 || len(c.module) == 0 || len(c.itemID) == 0 {
+	if len(c.classes) == 0 || len(c.modules) == 0 || len(c.items) == 0 {
 		return nil, errors.New("catalog is empty — run the server migrations + catalog sync first (`just migrate`)")
 	}
 	return c, nil
 }
 
-// fit inserts one object instance and authors its fitting: each module referenced
-// into the next free slot of its kind (honouring the class's slot layout — the
-// standard fittings stay within capacity), each cargo stack into the base hold
-// (module_id NULL). health/shield are left NULL: the server stamps them from the
+// slotSizes orders the size classes: a module fits a slot of its size or a larger one.
+const slotSizes = "SNBHM"
+
+// validate checks a fitting by the rules a player has to follow (docs/modules.md): every
+// module in a slot of its kind and large enough, enough power for all of them, and a hold
+// that is not overfull. The server would not refuse a broken one, it would just let the
+// ship drift without power.
+func (c *catalog) validate(p placement) error {
+	class, ok := c.classes[p.class]
+	if !ok {
+		return fmt.Errorf("unknown class %q", p.class)
+	}
+	slots := map[string][]string{}
+	for _, s := range class.slots {
+		for range s.Count {
+			slots[s.Kind] = append(slots[s.Kind], s.Size)
+		}
+	}
+	used := map[string]int{}
+	power, room := 0.0, class.volume
+	for _, key := range p.modules {
+		m, ok := c.modules[key]
+		if !ok {
+			return fmt.Errorf("unknown module %q", key)
+		}
+		i := used[m.slotKind]
+		used[m.slotKind]++
+		if i >= len(slots[m.slotKind]) {
+			return fmt.Errorf("no %s slot left for %q", m.slotKind, key)
+		}
+		if size := slots[m.slotKind][i]; strings.Index(slotSizes, m.size) > strings.Index(slotSizes, size) {
+			return fmt.Errorf("%q has size %s, %s slot %d only %s", key, m.size, m.slotKind, i, size)
+		}
+		power += m.params.PowerOutput - m.params.PowerDraw
+		room += m.params.CargoVolume
+	}
+	if power < 0 {
+		return fmt.Errorf("%v power missing", -power)
+	}
+	for _, stack := range p.cargo {
+		it, ok := c.items[stack.item]
+		if !ok || stack.qty <= 0 {
+			return fmt.Errorf("cargo %+v: unknown item or no quantity", stack)
+		}
+		room -= it.volume * stack.qty
+	}
+	for _, stack := range p.spares {
+		m, ok := c.modules[stack.item]
+		if !ok || stack.qty <= 0 {
+			return fmt.Errorf("spare modules %+v: unknown module or no quantity", stack)
+		}
+		room -= m.volume * stack.qty
+	}
+	// What an asteroid consists of does not have to fit into a hold.
+	if room < 0 && class.kind != "object" {
+		return fmt.Errorf("the hold is overfull by %d", -room)
+	}
+	return nil
+}
+
+// fit inserts one object instance and authors its fitting, after validate has accepted
+// it: each module into the next free slot of its kind, each cargo stack into the base hold
+// (module_id NULL). health/shield/armour are left NULL: the server stamps them from the
 // derived attributes on load.
 func (c *catalog) fit(ctx context.Context, tx pgx.Tx, sectorID int64, owner *int64, p placement) (int64, error) {
-	classID, ok := c.classID[p.class]
-	if !ok {
-		return 0, fmt.Errorf("unknown class %q", p.class)
+	if err := c.validate(p); err != nil {
+		return 0, err
 	}
-
 	var objID int64
 	if err := tx.QueryRow(ctx,
 		`INSERT INTO objects (object_class_id, owner_character_id, sector_id, name, x, y)
 		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		classID, owner, sectorID, p.name, p.x, p.y,
+		c.classes[p.class].id, owner, sectorID, p.name, p.x, p.y,
 	).Scan(&objID); err != nil {
 		return 0, fmt.Errorf("insert object: %w", err)
 	}
 
 	slotIndex := map[string]int{} // next free slot index per slot kind
 	for _, mk := range p.modules {
-		m, ok := c.module[mk]
-		if !ok {
-			return 0, fmt.Errorf("unknown module %q", mk)
-		}
+		m := c.modules[mk]
 		idx := slotIndex[m.slotKind]
 		slotIndex[m.slotKind]++
 		if _, err := tx.Exec(ctx,
@@ -328,16 +414,20 @@ func (c *catalog) fit(ctx context.Context, tx pgx.Tx, sectorID int64, owner *int
 	}
 
 	for _, cs := range p.cargo {
-		itemID, ok := c.itemID[cs.item]
-		if !ok {
-			return 0, fmt.Errorf("unknown item %q", cs.item)
-		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO object_items (object_id, module_id, item_type_id, quantity)
 			 VALUES ($1, NULL, $2, $3)`,
-			objID, itemID, cs.qty,
+			objID, c.items[cs.item].id, cs.qty,
 		); err != nil {
 			return 0, fmt.Errorf("insert cargo %q: %w", cs.item, err)
+		}
+	}
+	for _, cs := range p.spares {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO object_stored_modules (object_id, module_type_id, quantity) VALUES ($1, $2, $3)`,
+			objID, c.modules[cs.item].id, cs.qty,
+		); err != nil {
+			return 0, fmt.Errorf("insert spare module %q: %w", cs.item, err)
 		}
 	}
 	return objID, nil

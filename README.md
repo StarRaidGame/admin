@@ -14,7 +14,7 @@ PostgreSQL the server owns:
   dashes when the server is down.
 - **Users** — accounts table → account detail (characters → their owned objects).
 - **Objects** — objects table (sector-filtered) → object detail (class/attributes, position,
-  owner, hull/shield, **fitting** + **cargo**).
+  owner, hull/shield/armour, **fitting** with tiers + **cargo** with spare modules).
 - **Map** — a `<canvas>` plotting a sector's objects by `(x, y)`; drag-pan, wheel-zoom, click a
   blip → its detail page.
 
@@ -77,7 +77,9 @@ server).
 `cmd/seed` authors the starting world into PostgreSQL — a small galaxy (ten sectors, their jump
 gates and map features) with **"Starting Area"** as the starting sector, the
 `test@example.org` account (password `1234`, bcrypt-hashed) + a `Test Pilot` character, and a
-varied scene (player skiff + NPC ships + a station + asteroids). It composes instances from the
+varied scene (player skiff + differently fitted NPC ships + a station in refit range of the
+player + asteroids). Every fitting is checked against the catalog first (slots, sizes, power, hold);
+an invalid one stops the seed and nothing is written. It composes instances from the
 catalog the **server** synced; it never invents a type. Idempotent — re-running yields the same
 world and leaves data it did not author alone. Restart the server afterwards: it reads the world at
 boot.
